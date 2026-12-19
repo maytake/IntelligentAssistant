@@ -1,22 +1,22 @@
+import asyncio
 import datetime
+import logging
 from typing import Any
-from langchain_core.messages import HumanMessage, AIMessage, SystemMessage, ToolMessage
+from langchain_core.messages import SystemMessage
 from langgraph.constants import START
 from langgraph.graph import MessagesState, StateGraph
 from langgraph.prebuilt import ToolNode, tools_condition
-from sqlalchemy.orm import Session
 from langchain_openai import ChatOpenAI
 from app.config import settings
 from app.common.exceptions import BusinessException
 from app.models.user import User
-from app.schemas.ai import ChatRequest
-from app.services import agent_tools
+from app.services import agent_tools, booking_assistant
 
 SYSTEM_PROMPT = """你是智能实验室管理系统的 Agent，负责实验室预约、设备查询和用户管理，回答要简洁。
 你可以使用以下工具完成相应操作：
 1. search_lab_docs：查询实验室文档。
 2. list_open_labs / list_lab_equipment：查询当前开放的实验室或设备。
-3. create_lab_reservation：用户确认预约后，创建真实的预约落库。
+3. create_lab_reservation：仅生成待确认预约卡片。
 4. create_user：创建新用户（仅管理员可用，工具内部会校验当前用户角色）。
 5. get_today：查询当前日期进行日期换算。
 
@@ -35,8 +35,7 @@ SYSTEM_PROMPT = """你是智能实验室管理系统的 Agent，负责实验室�
 - 预约成功后，检查返回结果中的 lab_name 是否与用户要预约的实验室一致，如不一致需主动告知用户。
 
 ### 预约确认流程
-在提交预约之前必须向用户复述：实验室ID与名称（或设备ID与名称）、日期、开始时间、结束时间。并得到用户确认在进行实际操作。
-用户没说 【确认】【确认预约】【就这样预约】等确定性回复之前，不要调用 create_lab_reservation 工具。
+用户希望预约时，分别识别实验室名称和地点，查询名称时不要附加楼号。缺少起止时间时先给出实验室开放时间并追问，不能自行决定。收集实验室、日期和起止时间后调用 create_lab_reservation 生成一张卡片，复述参数并提示点击卡片确认。工具不会提交预约。文字确认无效，不得声称已提交或重复生成同一方案。修改方案时重新生成。
 工作流的确认环节里如果缺少了 lab_id 或 equipment_id，请先调用 list_open_labs / list_lab_equipment 工具查询到了lab_id 或 equipment_id再创建，不要瞎写。
 
 ### 其他
@@ -61,32 +60,11 @@ def _build_system_message(current_user: User | None = None) -> SystemMessage:
 TOOL_LABELS = {
     "list_open_labs": "查询开放实验室",
     "list_lab_equipment": "查询实验室设备",
-    "create_lab_reservation": "创建预约",
+    "create_lab_reservation": "生成预约方案",
     "create_user": "创建用户",
     "get_today": "查询当前日期",
     "search_lab_docs": "查询实验室文档",
 }
-
-
-def _build_history(data: ChatRequest) -> list:
-    history = []
-    for message in data.messages:
-        if message.role == "user" and message.content.strip():
-            history.append(HumanMessage(content=message.content.strip()))
-        elif message.role == "assistant" and message.content.strip():
-            history.append(AIMessage(content=message.content.strip()))
-    if not history:
-        raise BusinessException(message="对话内容为空")
-    return history
-
-# 把工具输出的结果收成短文本预览，避免整段的JSoN污染了输出的区域
-def _tool_output_preview(output: Any, limit: int = 200):
-    if isinstance(output, ToolMessage):
-        output = output.content
-    text = (
-        output if isinstance(output, str) else str(output)
-    )
-    return text if len(text) <= limit else text[:limit] + "..."
 
 
 def _chunk_text(chunk: Any):
@@ -106,8 +84,8 @@ def _chunk_text(chunk: Any):
     return str(content) if content is not None else ""
 
 
-def build_agent(db: Session, current_user: User):
-    tools = agent_tools.build_tools(db, current_user)
+def build_agent(current_user: User, proposals: list):
+    tools = agent_tools.build_tools(current_user, proposals)
     llm = ChatOpenAI(
         api_key=settings.LLM_API_KEY, 
         base_url=settings.LLM_BASE_URL,
@@ -130,11 +108,43 @@ def build_agent(db: Session, current_user: User):
     return graph.compile()
 
 
-async def stream_agent(db: Session, current_user: User, data: ChatRequest):
+async def stream_agent(current_user: User, history: list, proposals: list):
+    result = await asyncio.to_thread(booking_assistant.reply, history)
+    if result is None:
+        async for event in stream_model(current_user, history, proposals):
+            yield event
+        return
+
+    text, booking, card = result
+    if card:
+        proposals.append(card)
+    yield {"type": "tool_end", "label": "核对预约时段", "booking": booking}
+    yield {"type": "token", "content": text}
+    yield {"type": "done"}
+
+
+def model_error(exc):
+    code = getattr(exc, "status_code", None)
+    kind = type(exc).__name__
+    logging.warning("Agent request failed error=%s status=%s cause=%s",
+                    kind, code, type(exc.__cause__).__name__)
+    if code == 429:
+        return "模型服务暂时限流，请稍后重试。"
+    if code in (401, 403):
+        return "模型服务认证失败，请联系管理员检查模型配置。"
+    if "Timeout" in kind or isinstance(exc, TimeoutError):
+        return "模型服务响应超时，请稍后重试。"
+    if "Connection" in kind:
+        return "无法连接模型服务，请稍后重试。"
+    if kind == "GraphRecursionError":
+        return "工具调用次数过多，请补充实验室名称、日期和起止时间。"
+    return "智能助手暂时无法完成请求，请稍后重试。"
+
+
+async def stream_model(current_user: User, history: list, proposals: list):
     """生成器：边跑agent边yield事件，提供流式输出"""
     try:
-        history = _build_history(data)
-        agent = build_agent(db, current_user)
+        agent = build_agent(current_user, proposals)
         inputs = {"messages": [_build_system_message(current_user), *history]}
 
         yield {"type": "status", "message": "正在思考中，请稍后..."}
@@ -156,10 +166,7 @@ async def stream_agent(db: Session, current_user: User, data: ChatRequest):
                     "type": "tool_end",
                     "name": name,
                     "label": TOOL_LABELS.get(name, name),
-                    "preview": _tool_output_preview((event.get("data") or {}).get("output")
-                                                    )
                 }
-            # 返回实际回答的问题
             elif kind == "on_chat_model_stream":
                 metadata = event.get("metadata") or {}
                 if metadata.get("langgraph_node") not in [None, "agent"]:
@@ -169,44 +176,5 @@ async def stream_agent(db: Session, current_user: User, data: ChatRequest):
         yield {"type": "done"}
     except BusinessException as e:
         yield {"type": "error", "message": e.message}
-    except Exception:
-        yield {"type": "error", "message": "大模型调用失败，请稍后重试"}
-
-
-# def run_agent(db: Session, current_user: User, data: ChatRequest):
-#     """大模型对话"""
-#     if not data.messages:
-#         raise BusinessException(message="对话内容为空")
-#     history = []
-#     for message in data.messages:
-#         if message.role == "user" and message.content.strip():
-#             history.append(HumanMessage(content=message.content.strip()))
-#         elif message.role == "assistant" and message.content.strip():
-#             history.append(AIMessage(content=message.content.strip()))
-#     if not history:
-#         raise BusinessException(message="请输入您要对话的内容")
-
-#     agent = build_agent(db, current_user)
-#     try:
-#         result = agent.invoke(
-#             {"messages": [SystemMessage(content=SYSTEM_PROMPT), *history]},
-#             config={"recursion_limit": 10}
-#         )   # 设置对话循环上限10轮
-#     except BusinessException:
-#         raise
-#     except Exception:
-#         raise BusinessException(message="大模型调用失败，请稍后重试")
-    
-#     messages = result.get("messages") or []
-#     if not messages:
-#         raise BusinessException(message="大模型没有返回任何内容")
-#     for message in reversed(messages):
-#         if isinstance(message, AIMessage) and message.content.strip():
-#             content = message.content.strip()
-#             if isinstance(content, list):
-#                 content = "".join(
-#                     part.get("text", "") if isinstance(part, dict) else str(part)
-#                     for part in content
-#                 )
-#             if str(content).strip():
-#                 return str(content).strip()
+    except Exception as exc:
+        yield {"type": "error", "message": model_error(exc)}

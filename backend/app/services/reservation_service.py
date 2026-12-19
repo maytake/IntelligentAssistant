@@ -38,51 +38,51 @@ def get_reservation_page_list(db: Session, current_user: User, page: int, page_s
     return PageResponse(list=result, total=total)
 
 
-def create_reservation(db: Session, current_user: User, data: ReservationCreateRequest):
+def busy_reservations(db, lab_id, date, equipment_id):
+    return db.query(Reservation).filter(
+        Reservation.lab_id == lab_id, Reservation.date == date,
+        Reservation.status.in_([0, 1]), Reservation.equipment_id == equipment_id,
+    )
+
+
+def validate_reservation(db: Session, data: ReservationCreateRequest, *, lock=False):
+    """预览和正式提交共用规则。提交时锁定资源，重新检查冲突。"""
+    def first(query):
+        return (query.with_for_update() if lock else query).first()
+
     # 验证预约时间是否有效
     now = datetime.now()
     current_date = now.strftime("%Y-%m-%d")
     current_time = now.strftime("%H:%M:%S")
     if data.date < current_date:
         raise BusinessException(message="预约日期不能小于当前日期")
-    if data.end_time < data.start_time:
-        raise BusinessException(message="预约的结束时间不能小于开始时间")
+    if data.end_time <= data.start_time:
+        raise BusinessException(message="预约的结束时间必须晚于开始时间")
     if data.date == current_date and data.start_time < current_time:
         raise BusinessException(message="预约开始时间不能小于当前时间")
-    # 查出不可预约的实验室
-    lab = db.query(Lab).filter(Lab.id == data.lab_id).first()
-    if not lab:
-        raise BusinessException(message="实验室不存在")
-    if lab.status != 1:
-        raise BusinessException(message="实验室已关闭，不能预约")
+    lab = first(db.query(Lab).filter_by(id=data.lab_id))
+    if not lab or lab.status != 1:
+        raise BusinessException("实验室不存在或已关闭")
     if lab.open_time and data.start_time < lab.open_time:
-        raise BusinessException(message="预约时间不能早于实验室开放时间")
+        raise BusinessException(f"实验室从 {lab.open_time} 开放，请调整开始时间")
     if lab.close_time and data.end_time > lab.close_time:
-        raise BusinessException(message="预约时间不能晚于实验室关闭时间")
-    
-    # 查出不可有可预约的设备
-    if data.equipment_id:
-        equipment = db.query(Equipment).filter(Equipment.id == data.equipment_id).first()
-        if not equipment:
-            raise BusinessException(message="设备不存在")
-        if equipment.status != 1:
-            raise BusinessException(message="实验室设备正在维修中，不能预约")
+        raise BusinessException(f"实验室在 {lab.close_time} 关闭，请调整结束时间")
 
-    # 查出不可预约的实验室或者设备 
-    query = db.query(Reservation).filter(
-        Reservation.lab_id == data.lab_id, 
-        Reservation.date == data.date,
-        Reservation.status.in_([0, 1]),
-        Reservation.start_time <= data.end_time,
-        Reservation.end_time >= data.start_time
-        )
-    if data.equipment_id:
-        query = query.filter(Reservation.equipment_id == data.equipment_id)# 预约实验室设备
-    else:
-        query = query.filter(Reservation.equipment_id.is_(None))# 只预约实验室
-    if query.first():
-        raise BusinessException(message="实验室该时段已被预约")
+    equipment = None
+    if data.equipment_id is not None:
+        equipment = first(db.query(Equipment).filter_by(id=data.equipment_id, lab_id=data.lab_id))
+        if not equipment or equipment.status != 1:
+            raise BusinessException("该实验室的设备不存在或正在维修")
 
+    query = busy_reservations(db, data.lab_id, data.date, data.equipment_id)
+    if first(query.filter(Reservation.start_time <= data.end_time,
+                          Reservation.end_time >= data.start_time)):
+        raise BusinessException("该时段已被预约，请选择其他时间")
+    return lab, equipment
+
+
+def create_reservation(db: Session, current_user: User, data: ReservationCreateRequest, *, commit=True):
+    validate_reservation(db, data, lock=True)
     reservation_model = Reservation(
         user_id=current_user.id,
         lab_id=data.lab_id,
@@ -94,7 +94,11 @@ def create_reservation(db: Session, current_user: User, data: ReservationCreateR
         status=0,
         )
     db.add(reservation_model)
-    db.commit()
+    db.flush()
+    result_id = reservation_model.id
+    if commit:
+        db.commit()
+    return result_id
 
 
 def cancel_reservation(db: Session, current_user: User, reservation_id: int):
